@@ -67,7 +67,11 @@ def parse_file_blocks(answer: str, protected_globs: list[str], allow_protected: 
     for m in FILE_BLOCK_RE.finditer(answer):
         rel = normalize_relpath(m.group("path"))
         check_protected(rel, protected_globs, allow_protected=allow_protected)
-        body = m.group("body")
+        body = m.group("body").strip("\r\n")
+        if body.startswith("```"):
+            lines = body.splitlines()
+            if len(lines) >= 2 and lines[-1].strip() == "```":
+                body = "\n".join(lines[1:-1])
         if not body.endswith("\n"):
             body += "\n"
         files[rel] = body

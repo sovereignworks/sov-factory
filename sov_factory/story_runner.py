@@ -1,7 +1,10 @@
 """Manual 1-Story deterministic CLI runner on durable_flow (no auto-feeder until 5 clean runs)."""
 from __future__ import annotations
 
+import argparse
+import json
 import posixpath
+import sys
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -89,7 +92,7 @@ def build_story_steps(
     def _author_oracles(state: dict[str, Any]) -> dict[str, Any]:
         prompt = (
             "Write ONLY locked adversarial unit tests under tests/test_*.py (<= 260 lines, stdlib-only) BEFORE implementation.\n"
-            "Return === FILE: tests/test_...py === blocks.\n\n"
+            "Return ONLY file blocks formatted strictly as:\n=== FILE: tests/test_example_locked.py ===\n<python code>\n=== END FILE ===\n\n"
             f"Story {spec.story_id}: {spec.title}\n{spec.body}\n"
         )
         res = call_fn(oracle_lane[0], oracle_lane[1], oracle_lane[2], prompt, state["_op_key"], job_prefix="orc")
@@ -105,7 +108,7 @@ def build_story_steps(
         locked_blob = "\n\n".join(f"=== LOCKED: {k} ===\n{v}" for k, v in sorted(state["oracle_files"].items()))
         prompt = (
             "Implement the Story so every locked test below passes with zero warnings.\n"
-            "Do NOT modify test files or test/import hooks; return ONLY source === FILE: ... === blocks.\n\n"
+            "Do NOT modify test files or test/import hooks. Return ONLY source file blocks formatted strictly as:\n=== FILE: package/module.py ===\n<python code>\n=== END FILE ===\n\n"
             f"Story {spec.story_id}: {spec.title}\n{spec.body}\n\n{locked_blob}\n"
         )
         res = call_fn(code_lane[0], code_lane[1], code_lane[2], prompt, state["_op_key"], job_prefix="cod")
@@ -178,3 +181,53 @@ def build_story_steps(
         durable_flow.StepSpec("deterministic_verify_gate", _verify),
         durable_flow.StepSpec("cross_family_qa_and_gate", _qa_review),
     ]
+
+
+def load_story_spec(path: Path) -> StorySpec:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return StorySpec(
+        story_id=str(data["story_id"]),
+        title=str(data["title"]),
+        body=str(data["body"]),
+        repo=str(data["repo"]),
+        risk_tier=str(data.get("risk_tier", "low")),
+        kernel_human_only=bool(data.get("kernel_human_only", False)),
+        protected_globs=tuple(data.get("protected_globs", (".github/**",))),
+        test_cmd=tuple(data.get("test_cmd", ("python3", "-W", "error", "-m", "unittest", "discover", "-s", "tests", "-v"))),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Execute one Story end-to-end through the SovWorks durable spine")
+    ap.add_argument("--story-json", required=True, help="Path to Story JSON spec")
+    ap.add_argument("--db", required=True, help="Path to SQLite WAL durable workflow DB")
+    ap.add_argument("--repo-dir", help="Optional local repository checkout to overlay during verify_gate")
+    ap.add_argument("--run-id", help="Optional explicit run_id for crash-resume")
+    ap.add_argument("--out-json", help="Optional output file for structured receipt JSON")
+    args = ap.parse_args(argv)
+    spec = load_story_spec(Path(args.story_json))
+    store = durable_flow.DurableStore(Path(args.db))
+    steps = build_story_steps(spec, repo_dir=Path(args.repo_dir) if args.repo_dir else None)
+    rid = args.run_id or f"story-{spec.story_id}"
+    out = store.run_workflow(rid, "story-runner", f"story:{spec.story_id}", {"story_id": spec.story_id}, steps)
+    summary = {
+        "run_id": rid,
+        "story_id": spec.story_id,
+        "repo": spec.repo,
+        "qa_approved": out["qa_approved"],
+        "auto_merge_eligible": out["auto_merge_eligible"],
+        "auto_merge_reasons": out["auto_merge_reasons"],
+        "files": sorted(out["files"].keys()),
+        "verify_counts": out["verify_receipt"]["counts"],
+        "oracle_call": out["oracle_call"],
+        "code_call": out["code_call"],
+        "qa_call": out["qa_call"],
+    }
+    if args.out_json:
+        Path(args.out_json).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
