@@ -181,7 +181,8 @@ def build_pr_workflow_steps(
         if len(diff) > MAX_REVIEW_DIFF_CHARS:
             raise PolicyError(f"diff too large to review safely ({len(diff)} > {MAX_REVIEW_DIFF_CHARS})")
         prompt = (
-            "Independently review this unified diff and test output for bugs, security issues, or missing tests.\n"
+            "Independently review this unified diff and test output for bugs, security issues, missing tests, or unnecessary bloat.\n"
+            "BLOCK if this PR adds speculative abstractions, reimplements stdlib/OSS tooling, leaves dead compatibility shims, or could be written in half the code.\n"
             "Reply with:\nVERDICT: APPROVE\nor\nVERDICT: REQUEST_CHANGES\nBLOCKS: none (or numbered list)\n\n"
             f"=== DIFF ===\n{diff}\n\n=== TESTS ===\n{state['test_output']}"
         )

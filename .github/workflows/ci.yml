@@ -16,3 +16,5 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Run public scrub gate
         run: python3 -m sov_factory.scrub_gate .
+      - name: Run anti-bloat size gate
+        run: python3 -m sov_factory.size_gate . --max-file-lines 500 --max-src-lines 3000 --max-test-lines 2000
