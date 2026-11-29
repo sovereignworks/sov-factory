@@ -97,5 +97,48 @@ class PrWorkerAndPublishingTests(unittest.TestCase):
             self.assertIn("private_ipv4", rules)
 
 
+    def test_auto_merge_policy_gates_all_6_rules(self):
+        small_files = {"mod.py": "def f():\n    return 1\n", "tests/test_mod.py": "assert True\n"}
+        ok, reasons = pr_worker.evaluate_auto_merge_policy(
+            small_files,
+            test_ok=True,
+            review_approved=True,
+            author_client="grok-build",
+            reviewer_client="codex",
+            protected_globs=[".github/**"],
+            risk_tier="low",
+        )
+        self.assertTrue(ok, reasons)
+
+        # High risk, same family, protected path, existing test edit, or oversized PR must block
+        ok_hi, r_hi = pr_worker.evaluate_auto_merge_policy(
+            small_files,
+            test_ok=True,
+            review_approved=True,
+            author_client="codex",
+            reviewer_client="codex",
+            protected_globs=[".github/**"],
+            risk_tier="high",
+            edited_existing_tests=True,
+        )
+        self.assertFalse(ok_hi)
+        joined = "\n".join(r_hi)
+        self.assertIn("shares vendor family", joined)
+        self.assertIn("risk_tier='high'", joined)
+        self.assertIn("locked tests", joined)
+
+        ok_big, r_big = pr_worker.evaluate_auto_merge_policy(
+            {"big.py": "x = 1\n" * 450},
+            test_ok=True,
+            review_approved=True,
+            author_client="grok-build",
+            reviewer_client="codex",
+            protected_globs=[],
+            max_total_lines=400,
+        )
+        self.assertFalse(ok_big)
+        self.assertIn("exceeds auto-merge cap", "\n".join(r_big))
+
+
 if __name__ == "__main__":
     unittest.main()
