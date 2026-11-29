@@ -1,0 +1,7 @@
+# Copy to repos.local.toml (gitignored) and configure your repositories.
+[repos."org/example-app"]
+test_cmd = ["python3", "-m", "unittest", "discover", "-s", "tests"]
+auto_merge = false
+protected_paths = [".github/workflows/**", "**/*.env", "**/*pricing*", "**/*.csv", "**/*.xlsx"]
+default_author = ["cursor-agent", "cursor-sub", "composer-2.5"]
+default_reviewer = ["codex", "openai-sub", "gpt-6-astra"]
