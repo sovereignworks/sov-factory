@@ -199,3 +199,49 @@ def build_pr_workflow_steps(
         durable_flow.StepSpec("sandbox_test", _sandbox_test),
         durable_flow.StepSpec("different_family_review", _review),
     ]
+
+
+def evaluate_auto_merge_policy(
+    files: dict[str, str],
+    *,
+    test_ok: bool,
+    review_approved: bool,
+    author_client: str,
+    reviewer_client: str,
+    protected_globs: list[str],
+    risk_tier: str = "low",
+    max_files: int = 8,
+    max_total_lines: int = 400,
+    max_file_lines: int = 500,
+    edited_existing_tests: bool = False,
+) -> tuple[bool, list[str]]:
+    """Evaluate the 6-gate auto-merge policy. Returns (eligible, reasons_blocked)."""
+    reasons: list[str] = []
+    if not test_ok:
+        reasons.append("deterministic tests did not pass")
+    if not review_approved:
+        reasons.append("cross-family QA review not approved")
+    try:
+        broker.ensure_different_family(author_client, reviewer_client)
+    except broker.BrokerError as exc:
+        reasons.append(str(exc))
+    if risk_tier not in ("low", "medium"):
+        reasons.append(f"risk_tier={risk_tier!r} requires explicit human merge approval")
+    if edited_existing_tests:
+        reasons.append("modified or deleted existing locked tests (requires human approval)")
+    if len(files) == 0 or len(files) > max_files:
+        reasons.append(f"file count {len(files)} outside 1..{max_files}")
+    total_lines = 0
+    for rel, body in files.items():
+        try:
+            norm = normalize_relpath(rel)
+            check_protected(norm, protected_globs, allow_protected=False)
+        except PolicyError as exc:
+            reasons.append(str(exc))
+        n = body.count("\n") + (0 if body.endswith("\n") or not body else 1)
+        total_lines += n
+        if n > max_file_lines:
+            reasons.append(f"file {rel} has {n} lines (limit {max_file_lines})")
+    if total_lines > max_total_lines:
+        reasons.append(f"PR size {total_lines} lines exceeds auto-merge cap {max_total_lines}")
+    return (len(reasons) == 0), reasons
