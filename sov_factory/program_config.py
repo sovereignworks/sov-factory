@@ -322,7 +322,12 @@ def _open_posix_pinned(path: Path, o_dir: int, o_nofollow: int, o_nonblock: int,
         os.close(dfd)
 
 
-def _open_pinned_manifest(path: Path) -> int:
+def _is_link_or_reparse(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def _open_manifest(path: Path) -> int:
+    """Open manifest using kernel O_DIRECTORY|O_NOFOLLOW|dir_fd pinning on POSIX, or trusted-local fallback on Windows."""
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
     o_binary = getattr(os, "O_BINARY", 0)
@@ -330,13 +335,33 @@ def _open_pinned_manifest(path: Path) -> int:
     file_flags = os.O_RDONLY | o_nofollow | o_nonblock | o_binary
     if o_dir and o_nofollow and os.open in getattr(os, "supports_dir_fd", set()):
         return _open_posix_pinned(path, o_dir, o_nofollow, o_nonblock, file_flags)
-    _err("secure symlink-safe manifest open is unavailable on this platform")
+    # Trusted-local-checkout fallback for Windows (lacks POSIX O_NOFOLLOW/dir_fd; not TOCTOU-atomic)
+    cur = Path(path.anchor) if path.is_absolute() else Path(".")
+    for part in (path.parts[1:] if path.is_absolute() else path.parts):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            _err("parent traversal rejected")
+        cur = cur / part
+        try:
+            if _is_link_or_reparse(os.lstat(cur)):
+                _err("symlink ancestor or config path rejected")
+        except OSError as exc:
+            raise ProgramConfigError(str(exc)) from exc
+    try:
+        st = os.lstat(path)
+        target = path / CONFIG_FILENAME if stat.S_ISDIR(st.st_mode) else path
+        if _is_link_or_reparse(os.lstat(target)):
+            _err("symlink config file rejected")
+        return os.open(target, file_flags)
+    except OSError as exc:
+        raise ProgramConfigError(str(exc)) from exc
 
 
 def load_program_config(path: str | Path) -> ProgramConfig:
     if isinstance(path, str) and not path:
         _err("empty config path")
-    fd = _open_pinned_manifest(Path(path))
+    fd = _open_manifest(Path(path))
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             _err("config path is not a regular file")
