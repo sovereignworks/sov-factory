@@ -22,6 +22,15 @@ class FakeRunner:
         if cmd[:3] == ["git", "ls-remote", "--exit-code"]: return _cp(cmd, f"{self.sha}\tmain\n")
         if cmd[:2] == ["git", "clone"]: Path(cmd[-1]).mkdir(parents=True, exist_ok=True)
         return _cp(cmd)
+class FailRunner(FakeRunner):
+    def __init__(self, fail):
+        super().__init__()
+        self.fail = fail
+    def __call__(self, cmd, **kw):
+        if self.fail in cmd:
+            self.calls.append((list(cmd), kw))
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="failed")
+        return super().__call__(cmd, **kw)
 class PullAndTomlTests(unittest.TestCase):
     def test_size_gate_toml(self):
         with tempfile.TemporaryDirectory() as td:
@@ -64,6 +73,22 @@ class PullAndTomlTests(unittest.TestCase):
             self.assertTrue(res["rolled_back"])
             self.assertEqual(Path(os.readlink(base / "current")).name, OLD)
             self.assertEqual(json.loads(hb.read_text(encoding="utf-8"))["status"], "rolled_back")
+    def test_failed_fetch_leaves_no_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "app"
+            with self.assertRaises(RuntimeError):
+                pull_deploy_once("https://example.invalid/r.git", "main", base, "sovworks-client", "http://x/health", runner=FailRunner("fetch"), proof_fn=lambda e, s: (True, "ok"))
+            self.assertFalse((base / "releases" / SHA).exists())
+    def test_first_deploy_rollback_stop(self):
+        for fail_stop, expected in ((False, True), (True, False)):
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td) / "app"
+                hb = Path(td) / "hb.json"
+                runner = FailRunner("stop") if fail_stop else FakeRunner()
+                res = pull_deploy_once("https://example.invalid/r.git", "main", base, "sovworks-client", "http://x/health", heartbeat_path=hb, runner=runner, proof_fn=lambda e, s: (False, "bad"))
+                self.assertEqual(res["rolled_back"], expected)
+                self.assertIn(["sudo", "-n", "systemctl", "stop", "sovworks-client"], [c for c, _ in runner.calls])
+                self.assertEqual(json.loads(hb.read_text(encoding="utf-8"))["status"], "rolled_back" if expected else "rollback_failed")
     def test_verify_live(self):
         with tempfile.TemporaryDirectory() as td:
             hb = Path(td) / "hb.json"

@@ -188,11 +188,15 @@ def pull_deploy_once(repo_url: str, ref: str, base_dir: Path, unit: str, health_
         proc = runner(cmd, capture_output=True, text=True, timeout=timeout, **kw)
         if proc.returncode != 0: raise RuntimeError(f"command failed rc={proc.returncode}: {' '.join(cmd)} {getattr(proc, 'stderr', '')}")
         return proc
+    def _systemctl(action: str) -> Any:
+        cmd = ["sudo", "-n", "systemctl", action, unit] if use_sudo else ["systemctl"] + (["--user"] if user_scope else []) + [action, unit]
+        return runner(cmd, capture_output=True, text=True, timeout=30)
     ok_disk, disk_detail = check_disk_headroom((base, Path("/tmp")), min_free_mb)
     if not ok_disk:
         _hb("disk_low")
         raise RuntimeError(disk_detail)
-    ls = _checked(["git", "ls-remote", "--exit-code", repo_url, ref], git_timeout_s)
+    if not (not repo_url.startswith("-") and not ref.startswith("-")): raise ValueError("unsafe repo_url or ref refused")
+    ls = _checked(["git", "ls-remote", "--exit-code", "--", repo_url, ref], git_timeout_s)
     sha = ((ls.stdout or "").split() or [""])[0].lower()
     if not HEX_SHA_RE.fullmatch(sha): raise ValueError(f"unresolved non-hex ref {ref!r}: {sha!r}")
     current = base / "current"
@@ -205,21 +209,36 @@ def pull_deploy_once(repo_url: str, ref: str, base_dir: Path, unit: str, health_
     rel_dir = base / "releases" / sha
     if not rel_dir.is_dir():
         rel_dir.parent.mkdir(parents=True, exist_ok=True)
-        _checked(["git", "clone", "--depth", "1", repo_url, str(rel_dir)], git_timeout_s)
-        _checked(["git", "-C", str(rel_dir), "fetch", "--depth", "1", "origin", sha], git_timeout_s)
-        _checked(["git", "-C", str(rel_dir), "checkout", "--detach", sha], git_timeout_s)
-    _checked(["uv", "sync", "--frozen"], sync_timeout_s, cwd=str(rel_dir))
+        stage = base / "releases" / f".stage-{sha}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+        try:
+            _checked(["git", "clone", "--depth", "1", "--", repo_url, str(stage)], git_timeout_s)
+            _checked(["git", "-C", str(stage), "fetch", "--depth", "1", "origin", sha], git_timeout_s)
+            _checked(["git", "-C", str(stage), "checkout", "--detach", sha], git_timeout_s)
+            _checked(["uv", "sync", "--frozen"], sync_timeout_s, cwd=str(stage))
+        except Exception:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+        os.replace(stage, rel_dir)
+    else:
+        _checked(["uv", "sync", "--frozen"], sync_timeout_s, cwd=str(rel_dir))
     deployer = make_systemd_deployer({"live": base}, {"live": unit}, user_scope=user_scope, use_sudo=use_sudo, runner=runner)
     deployer("live", sha)
     ok, detail = proof("live", sha)
     if not ok:
+        rolled_back = False
         try:
-            if prev_raw is not None: deployer("live", Path(prev_raw).name)
-            elif current.is_symlink(): current.unlink()
+            if prev_raw is not None:
+                deployer("live", Path(prev_raw).name)
+                rolled_back = True
+            else:
+                if current.is_symlink():
+                    current.unlink()
+                stop_proc = _systemctl("stop")
+                rolled_back = (stop_proc.returncode == 0)
         except Exception:
             pass
-        _hb("rolled_back", sha)
-        return {"ok": False, "changed": True, "rolled_back": True, "sha": sha, "detail": detail}
+        _hb("rolled_back" if rolled_back else "rollback_failed", sha)
+        return {"ok": False, "changed": True, "rolled_back": rolled_back, "sha": sha, "detail": detail}
     _hb("deployed", sha)
     return {"ok": True, "changed": True, "rolled_back": False, "sha": sha, "detail": detail}
 
