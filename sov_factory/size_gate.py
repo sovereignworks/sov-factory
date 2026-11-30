@@ -7,6 +7,7 @@ import io
 from pathlib import Path
 import sys
 import tokenize
+import tomllib
 
 SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules", ".pytest_cache", "dist", "build"})
 SOURCE_EXTS = frozenset({".py", ".sh", ".sql", ".yml", ".yaml", ".toml"})
@@ -196,32 +197,48 @@ def check_tree(
     }
 
 
+def _load_toml_limits(root: Path) -> dict[str, int]:
+    path = Path(root) / "sov-program.toml"
+    if not path.is_file(): return {}
+    limits = tomllib.loads(path.read_text(encoding="utf-8")).get("limits") or {}
+    return {k: int(limits[k]) for k in ("max_file_lines", "max_src_lines", "max_test_lines", "max_regression_lines") if k in limits}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Enforce per-file, repo-wide, and AST anti-bloat ceilings")
     ap.add_argument("root", nargs="?", default=".")
-    ap.add_argument("--max-file-lines", type=int, default=500)
-    ap.add_argument("--max-src-lines", type=int, default=3000)
-    ap.add_argument("--max-test-lines", type=int, default=2000)
-    ap.add_argument("--max-regression-lines", type=int, default=1000)
+    ap.add_argument("--max-file-lines", type=int, default=None)
+    ap.add_argument("--max-src-lines", type=int, default=None)
+    ap.add_argument("--max-test-lines", type=int, default=None)
+    ap.add_argument("--max-regression-lines", type=int, default=None)
+    ap.add_argument("--from-program-toml", action="store_true")
     ap.add_argument("--allow-semicolons", action="store_true")
     ap.add_argument("--max-func-lines", type=int, default=None)
     ap.add_argument("--max-complexity", type=int, default=None)
     args = ap.parse_args(argv)
+    toml_limits = _load_toml_limits(Path(args.root))
+    if args.from_program_toml and not (Path(args.root) / "sov-program.toml").is_file():
+        print("SIZE_GATE FAIL: sov-program.toml not found", file=sys.stderr)
+        return 2
+    max_file_lines = args.max_file_lines if args.max_file_lines is not None else toml_limits.get("max_file_lines", 500)
+    max_src_lines = args.max_src_lines if args.max_src_lines is not None else toml_limits.get("max_src_lines", 3000)
+    max_test_lines = args.max_test_lines if args.max_test_lines is not None else toml_limits.get("max_test_lines", 2000)
+    max_regression_lines = args.max_regression_lines if args.max_regression_lines is not None else toml_limits.get("max_regression_lines", 1000)
     res = check_tree(
         Path(args.root),
-        max_file_lines=args.max_file_lines,
-        max_total_src_lines=args.max_src_lines,
-        max_total_test_lines=args.max_test_lines,
-        max_total_regression_lines=args.max_regression_lines,
+        max_file_lines=max_file_lines,
+        max_total_src_lines=max_src_lines,
+        max_total_test_lines=max_test_lines,
+        max_total_regression_lines=max_regression_lines,
         forbid_semicolons=not args.allow_semicolons,
         max_func_lines=args.max_func_lines,
         max_complexity=args.max_complexity,
     )
     if res["ok"]:
         print(
-            f"SIZE_GATE PASS: src={res['src_lines']}/{args.max_src_lines} "
-            f"test={res['test_lines']}/{args.max_test_lines} reg={res['regression_lines']}/{args.max_regression_lines} files={res['file_count']} "
-            f"(max_file={args.max_file_lines}, max_fn={res['max_func_lines_seen']}, max_cc={res['max_complexity_seen']})"
+            f"SIZE_GATE PASS: src={res['src_lines']}/{max_src_lines} "
+            f"test={res['test_lines']}/{max_test_lines} reg={res['regression_lines']}/{max_regression_lines} files={res['file_count']} "
+            f"(max_file={max_file_lines}, max_fn={res['max_func_lines_seen']}, max_cc={res['max_complexity_seen']})"
         )
         return 0
     print("SIZE_GATE FAIL:")
