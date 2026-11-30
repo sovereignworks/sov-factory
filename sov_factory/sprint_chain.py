@@ -7,10 +7,12 @@ import math
 from collections.abc import Callable
 from typing import Any
 
-from sov_factory import durable_flow
+from pathlib import Path
+
+from sov_factory import durable_flow, program_config
 
 _HEALTH_FIELDS = ("critical_alerts", "ratchet_regressed", "unverified_rollback")
-_INTERNAL = frozenset({"_op_key", "_pending_sprint_id", "_pending_failed_stories"})
+_INTERNAL = frozenset({"_op_key", "_pending_sprint_id", "_pending_failed_stories", "_start_rotation_index", "_program_config_sha256"})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -87,30 +89,39 @@ def _validate_sprints(sprints: list[SprintPlan]) -> None:
             stories.add(story_id)
 
 
-def _accepts_op_key(fn: Callable[..., Any]) -> bool:
+def _bindable_kwargs(fn: Callable[..., Any], args: tuple[Any, ...], candidates: dict[str, Any]) -> dict[str, Any]:
     try:
         sig = inspect.signature(fn)
+        bound = sig.bind_partial(*args)
     except (TypeError, ValueError):
-        return False
-    return any(
-        p.kind is inspect.Parameter.VAR_KEYWORD
-        or (
-            p.name == "op_key"
-            and p.kind in (
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.KEYWORD_ONLY,
-            )
-        )
-        for p in sig.parameters.values()
-    )
+        return {}
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    out: dict[str, Any] = {}
+    for name, val in candidates.items():
+        if val is None or name in bound.arguments:
+            continue
+        param = sig.parameters.get(name)
+        if has_var_kw or (
+            param is not None
+            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        ):
+            out[name] = val
+    return out
 
 
-def _invoke(fn: Callable[..., Any], args: tuple[Any, ...], state: dict[str, Any]) -> Any:
-    if _accepts_op_key(fn):
-        op_key = state.get("_op_key")
-        if op_key is not None:
-            return fn(*args, op_key=op_key)
-    return fn(*args)
+def _invoke(
+    fn: Callable[..., Any],
+    args: tuple[Any, ...],
+    state: dict[str, Any],
+    extra: dict[str, Any] | None = None,
+) -> Any:
+    candidates: dict[str, Any] = {}
+    if state.get("_op_key") is not None:
+        candidates["op_key"] = state["_op_key"]
+    if extra:
+        candidates.update(extra)
+    kwargs = _bindable_kwargs(fn, args, candidates)
+    return fn(*args, **kwargs) if kwargs else fn(*args)
 
 
 def evaluate_sprint_health(
@@ -198,7 +209,13 @@ def run_sprint_chain(
     run_story_fn: Callable[..., Any],
     health_fn: Callable[..., Any],
     gate: SprintHealthGate = SprintHealthGate(),
+    *,
+    start_rotation_index: int = 0,
+    program_root: str | Path | None = None,
 ) -> dict:
+    if isinstance(start_rotation_index, bool) or not isinstance(start_rotation_index, int) or start_rotation_index < 0:
+        raise ValueError("start_rotation_index must be a non-negative int")
+    loaded_cfg = program_config.load_program_config(program_root) if program_root is not None else None
     gate_errors = _gate_errors(gate)
     if gate_errors:
         raise ValueError("; ".join(gate_errors))
@@ -212,14 +229,23 @@ def run_sprint_chain(
         "blockers": [],
         "sprint_results": [],
     }
+    if start_rotation_index != 0:
+        initial_state["_start_rotation_index"] = start_rotation_index
+    if loaded_cfg is not None:
+        initial_state["_program_config_sha256"] = durable_flow.canonical_digest(dataclasses.asdict(loaded_cfg))
 
-    def make_story_step(sprint: SprintPlan, story_index: int, story_id: str):
+    def make_story_step(sprint: SprintPlan, story_index: int, story_id: str, rotation_index: int):
         def step_fn(state: dict) -> dict:
             if state.get("status") == "halted":
                 return _strip_op_key(state)
             failed = 0 if story_index == 0 else int(state.get("_pending_failed_stories", 0))
             try:
-                outcome = _invoke(run_story_fn, (sprint.sprint_id, story_id), state)
+                outcome = _invoke(
+                    run_story_fn,
+                    (sprint.sprint_id, story_id),
+                    state,
+                    {"rotation_index": rotation_index, "program_config": loaded_cfg},
+                )
             except Exception:
                 failed += 1
             else:
@@ -251,9 +277,11 @@ def run_sprint_chain(
         return durable_flow.StepSpec(name=f"sprint:{sprint.sprint_id}:health", fn=step_fn)
 
     steps: list[durable_flow.StepSpec] = []
+    story_cursor = 0
     for i, sprint in enumerate(sprints):
         for j, story_id in enumerate(sprint.story_ids):
-            steps.append(make_story_step(sprint, j, story_id))
+            steps.append(make_story_step(sprint, j, story_id, start_rotation_index + story_cursor))
+            story_cursor += 1
         steps.append(make_health_step(sprint, i))
     final = store.run_workflow(
         run_id=chain_id,
