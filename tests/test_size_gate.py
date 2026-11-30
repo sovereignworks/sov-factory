@@ -68,5 +68,47 @@ class SizeGateTests(unittest.TestCase):
                 self.assertTrue(res["violations"])
 
 
+
+    def test_counts_regression_and_repro_files_in_separate_bucket(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "tests").mkdir()
+            (root / "tests" / "test_core.py").write_text("x = 1\n" * 10, encoding="utf-8")
+            (root / "tests" / "test_core_regression.py").write_text("x = 1\n" * 20, encoding="utf-8")
+            res = size_gate.check_tree(root, max_total_test_lines=15, max_total_regression_lines=25)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((res["test_lines"], res["regression_lines"]), (10, 20))
+
+
+
+    def test_blank_lines_comments_and_docstrings_are_free_and_src_cannot_escape_to_reg(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            doc = '"""\n' + ("doc line\n" * 15) + '"""\n'
+            (root / "clean.py").write_text(doc + "# comment\n\n" * 20 + "def f():\n    " + '"""fn doc\n    line 2\n    """\n    return 1\n', encoding="utf-8")
+            res = size_gate.check_tree(root, max_file_lines=10, max_total_src_lines=10)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["src_lines"], 2)
+
+            # Production file outside tests/ named repro_*.py MUST stay in src and face semicolon/AST checks
+            (root / "repro_prod.py").write_text("a = 1; b = 2\n", encoding="utf-8")
+            res_esc = size_gate.check_tree(root, max_file_lines=50, max_total_src_lines=50)
+            self.assertFalse(res_esc["ok"])
+            self.assertEqual(res_esc["regression_lines"], 0)
+            self.assertEqual(res_esc["src_lines"], 3)
+            self.assertTrue(any("semicolon" in v for v in res_esc["violations"]))
+            (root / "repro_prod.py").unlink()
+
+            # Production files named test_*.py or inside pkg/tests/ MUST stay in src and face AST checks
+            (root / "pkg" / "tests").mkdir(parents=True)
+            (root / "pkg" / "test_payload.py").write_text("x = 1; y = 2\n", encoding="utf-8")
+            (root / "pkg" / "tests" / "payload.py").write_text("p = 1; q = 2\n", encoding="utf-8")
+            res_nest = size_gate.check_tree(root, max_file_lines=50, max_total_src_lines=50)
+            self.assertFalse(res_nest["ok"])
+            self.assertEqual(res_nest["test_lines"], 0)
+            self.assertEqual(res_nest["src_lines"], 4)
+            self.assertEqual(sum(1 for v in res_nest["violations"] if "semicolon" in v), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

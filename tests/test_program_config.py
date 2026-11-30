@@ -171,14 +171,25 @@ class ProgramConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(pc.ProgramConfigError, "MAX_CONFIG_BYTES"):
                 pc.load_program_config(big)
 
-    def test_fails_closed_when_platform_lacks_secure_pinned_open(self):
+    def test_windows_style_fallback_loads_local_manifest_and_blocks_symlinks(self):
         with tempfile.TemporaryDirectory() as td:
-            p = Path(td).resolve() / "sov-program.toml"
+            root = Path(td).resolve()
+            p = root / "sov-program.toml"
             p.write_text(MINIMAL_LINUX, encoding="utf-8")
-            unsupported_os = SimpleNamespace(O_RDONLY=os.O_RDONLY, supports_dir_fd=set())
-            with mock.patch.object(pc, "os", unsupported_os):
-                with self.assertRaisesRegex(pc.ProgramConfigError, "unavailable"):
-                    pc.load_program_config(p)
+            sym = root / "sym.toml"
+            sym.symlink_to(p)
+            win_os = SimpleNamespace(O_RDONLY=os.O_RDONLY, O_BINARY=0, lstat=os.lstat, open=os.open, fstat=os.fstat, read=os.read, close=os.close, supports_dir_fd=set())
+            real_sub = root / "real" / "sub"
+            real_sub.mkdir(parents=True)
+            (real_sub / "sov-program.toml").write_text(MINIMAL_LINUX, encoding="utf-8")
+            alias = root / "alias"
+            alias.symlink_to(root / "real")
+            with mock.patch.object(pc, "os", win_os):
+                self.assertEqual(pc.load_program_config(root).name, "demo-svc")
+                with self.assertRaises(pc.ProgramConfigError):
+                    pc.load_program_config(sym)
+                with self.assertRaises(pc.ProgramConfigError):
+                    pc.load_program_config(alias / "sub" / "sov-program.toml")
 
 
 if __name__ == "__main__":
