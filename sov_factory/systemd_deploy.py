@@ -218,11 +218,11 @@ def pull_deploy_once(repo_url: str, ref: str, base_dir: Path, unit: str, health_
             shutil.rmtree(stage, ignore_errors=True)
             raise
         os.replace(stage, rel_dir)
-    try:
-        _checked(["uv", "sync", "--frozen"], sync_timeout_s, cwd=str(rel_dir))
-    except Exception:
-        shutil.rmtree(rel_dir, ignore_errors=True)
-        raise
+        try:
+            _checked(["uv", "sync", "--frozen"], sync_timeout_s, cwd=str(rel_dir))
+        except Exception:
+            shutil.rmtree(rel_dir, ignore_errors=True)
+            raise
     deployer = make_systemd_deployer({"live": base}, {"live": unit}, user_scope=user_scope, use_sudo=use_sudo, runner=runner)
     deployer("live", sha)
     ok, detail = proof("live", sha)

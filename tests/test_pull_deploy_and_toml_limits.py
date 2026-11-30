@@ -92,6 +92,16 @@ class PullAndTomlTests(unittest.TestCase):
             uv_kws = [kw for c, kw in runner.calls if c == ["uv", "sync", "--frozen"]]
             self.assertEqual(len(uv_kws), 1)
             self.assertEqual(uv_kws[0].get("cwd"), str(base / "releases" / SHA))
+    def test_existing_live_release_survives_unhealthy_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "app"
+            (base / "releases" / SHA).mkdir(parents=True)
+            os.symlink(str(base / "releases" / SHA), str(base / "current"))
+            runner = FakeRunner()
+            res = pull_deploy_once("https://example.invalid/r.git", "main", base, "sovworks-client", "http://x/health", runner=runner, proof_fn=lambda e, s: (False, "bad"))
+            self.assertFalse(res["ok"])
+            self.assertNotIn(["uv", "sync", "--frozen"], [c for c, _ in runner.calls])
+            self.assertTrue((base / "releases" / SHA).is_dir())
     def test_first_deploy_rollback_stop(self):
         for fail_stop, expected in ((False, True), (True, False)):
             with tempfile.TemporaryDirectory() as td:
