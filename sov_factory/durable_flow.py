@@ -249,6 +249,59 @@ class DurableStore:
                 "error": row[5],
             }
 
+    def _claim_run(self, run_id: str, workflow_name: str, resource_key: str, init_json: str, holder: str, gen: int) -> str | None:
+        ts = time.time()
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            self._assert_fenced_tx(c, resource_key, holder, gen, ts)
+            existing = c.execute(
+                "SELECT workflow_name, resource_key, input_json, status FROM workflow_runs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            prior_status: str | None = None
+            if existing:
+                if existing[:3] != (workflow_name, resource_key, init_json):
+                    c.execute("ROLLBACK")
+                    raise RunMismatchError(f"run_id {run_id!r} already bound to different workflow/resource/input")
+                prior_status = existing[3]
+                if prior_status != "completed":
+                    c.execute("UPDATE workflow_runs SET status='running', updated_at=? WHERE run_id=?", (ts, run_id))
+            else:
+                c.execute(
+                    "INSERT INTO workflow_runs (run_id, workflow_name, resource_key, status, input_json, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 'running', ?, ?, ?)",
+                    (run_id, workflow_name, resource_key, init_json, ts, ts),
+                )
+            c.execute("COMMIT")
+            return prior_status
+
+    def _pause_for_approval(self, run_id: str, step_name: str, in_hash: str, resource_key: str, holder: str, gen: int) -> None:
+        now = time.time()
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            self._assert_fenced_tx(c, resource_key, holder, gen, now)
+            c.execute(
+                "INSERT OR REPLACE INTO workflow_steps (run_id, step_name, input_hash, status, output_json, updated_at) "
+                "VALUES (?, ?, ?, 'waiting_approval', NULL, ?)",
+                (run_id, step_name, in_hash, now),
+            )
+            c.execute("UPDATE workflow_runs SET status='waiting_approval', updated_at=? WHERE run_id=?", (now, run_id))
+            c.execute("COMMIT")
+
+    def _mark_failed(self, run_id: str, resource_key: str, holder: str, gen: int, exc: Exception) -> None:
+        try:
+            now = time.time()
+            with self._conn() as c:
+                c.execute("BEGIN IMMEDIATE")
+                self._assert_fenced_tx(c, resource_key, holder, gen, now)
+                c.execute(
+                    "UPDATE workflow_runs SET status='failed', error=?, updated_at=? WHERE run_id=?",
+                    (f"{type(exc).__name__}: {exc}"[:500], now, run_id),
+                )
+                c.execute("COMMIT")
+        except Exception as persist_exc:
+            print(f"durable_flow: failed to persist failure status for {run_id}: {persist_exc}", file=sys.stderr)
+
     def run_workflow(
         self,
         run_id: str,
@@ -263,31 +316,13 @@ class DurableStore:
         names = [s.name for s in steps]
         if len(names) != len(set(names)):
             raise ValueError(f"duplicate step names in workflow {workflow_name!r}: {names}")
-
-        exec_holder, gen = self.acquire_lease(resource_key, holder=holder, ttl_s=lease_ttl_s)
         init_json = json.dumps(initial_state, sort_keys=True)
+        exec_holder, gen = self.acquire_lease(resource_key, holder=holder, ttl_s=lease_ttl_s)
+        run_claimed = False
+        prior_status: str | None = None
         try:
-            ts = time.time()
-            with self._conn() as c:
-                c.execute("BEGIN IMMEDIATE")
-                self._assert_fenced_tx(c, resource_key, exec_holder, gen, ts)
-                existing = c.execute(
-                    "SELECT workflow_name, resource_key, input_json FROM workflow_runs WHERE run_id=?",
-                    (run_id,),
-                ).fetchone()
-                if existing:
-                    if existing != (workflow_name, resource_key, init_json):
-                        c.execute("ROLLBACK")
-                        raise RunMismatchError(f"run_id {run_id!r} already bound to different workflow/resource/input")
-                    c.execute("UPDATE workflow_runs SET status='running', updated_at=? WHERE run_id=?", (ts, run_id))
-                else:
-                    c.execute(
-                        "INSERT INTO workflow_runs (run_id, workflow_name, resource_key, status, input_json, created_at, updated_at) "
-                        "VALUES (?, ?, ?, 'running', ?, ?, ?)",
-                        (run_id, workflow_name, resource_key, init_json, ts, ts),
-                    )
-                c.execute("COMMIT")
-
+            prior_status = self._claim_run(run_id, workflow_name, resource_key, init_json, exec_holder, gen)
+            run_claimed = True
             state = dict(initial_state)
             for spec in steps:
                 in_hash = canonical_digest(state)
@@ -296,35 +331,25 @@ class DurableStore:
                         "SELECT status, input_hash, output_json FROM workflow_steps WHERE run_id=? AND step_name=?",
                         (run_id, spec.name),
                     ).fetchone()
-                if cached and cached[0] == "completed":
-                    if cached[1] != in_hash:
-                        raise RunMismatchError(
-                            f"checkpoint input_hash drift on {run_id}/{spec.name}: stored={cached[1]} != current={in_hash}"
-                        )
-                    state = json.loads(cached[2])
-                    continue
+                if cached and cached[0] == "completed" and cached[1] != in_hash:
+                    raise RunMismatchError(
+                        f"checkpoint input_hash drift on {run_id}/{spec.name}: stored={cached[1]} != current={in_hash}"
+                    )
 
+                appr = None
                 if spec.requires_approval:
                     appr = self.get_approval(run_id, spec.name, in_hash)
                     if appr is None:
-                        now = time.time()
-                        with self._conn() as c:
-                            c.execute("BEGIN IMMEDIATE")
-                            self._assert_fenced_tx(c, resource_key, exec_holder, gen, now)
-                            c.execute(
-                                "INSERT OR REPLACE INTO workflow_steps (run_id, step_name, input_hash, status, output_json, updated_at) "
-                                "VALUES (?, ?, ?, 'waiting_approval', NULL, ?)",
-                                (run_id, spec.name, in_hash, now),
-                            )
-                            c.execute(
-                                "UPDATE workflow_runs SET status='waiting_approval', updated_at=? WHERE run_id=?",
-                                (now, run_id),
-                            )
-                            c.execute("COMMIT")
+                        self._pause_for_approval(run_id, spec.name, in_hash, resource_key, exec_holder, gen)
                         raise ApprovalPending(run_id, spec.name, in_hash, f"awaiting approval before {spec.name}")
+
+                if cached and cached[0] == "completed":
+                    state = json.loads(cached[2])
+                    continue
+
+                if appr is not None:
                     state = {**state, "approval": appr}
 
-                # Renew & fence right before executing step; supply deterministic idempotency_key for external deduplication
                 self.renew_lease(resource_key, exec_holder, gen, ttl_s=lease_ttl_s)
                 step_input = {**state, "_op_key": f"{run_id}-{spec.name}-{in_hash}"}
                 out = spec.fn(step_input)
@@ -332,7 +357,6 @@ class DurableStore:
                     raise TypeError(f"step {spec.name!r} must return dict, got {type(out).__name__}")
                 out.pop("_op_key", None)
 
-                # Transactional fencing check before committing checkpoint
                 now = time.time()
                 with self._conn() as c:
                     c.execute("BEGIN IMMEDIATE")
@@ -357,19 +381,13 @@ class DurableStore:
             return state
         except ApprovalPending:
             raise
+        except RunMismatchError as exc:
+            if run_claimed and prior_status != "completed":
+                self._mark_failed(run_id, resource_key, exec_holder, gen, exc)
+            raise
         except Exception as exc:
-            try:
-                now = time.time()
-                with self._conn() as c:
-                    c.execute("BEGIN IMMEDIATE")
-                    self._assert_fenced_tx(c, resource_key, exec_holder, gen, now)
-                    c.execute(
-                        "UPDATE workflow_runs SET status='failed', error=?, updated_at=? WHERE run_id=?",
-                        (f"{type(exc).__name__}: {exc}"[:500], now, run_id),
-                    )
-                    c.execute("COMMIT")
-            except Exception as persist_exc:
-                print(f"durable_flow: failed to persist failure status for {run_id}: {persist_exc}", file=sys.stderr)
+            if run_claimed:
+                self._mark_failed(run_id, resource_key, exec_holder, gen, exc)
             raise
         finally:
             try:

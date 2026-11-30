@@ -1,0 +1,44 @@
+schema_version = 1
+
+[program]
+name = "sov-factory"
+kind = "library"
+runtime = "python"
+targets = ["linux-x86_64", "macos-arm64"]
+runner = "native"
+toolchain = "python-3.12"
+environments = ["dev", "test", "uat", "prod"]
+
+[limits]
+max_file_lines = 500
+max_src_lines = 3000
+max_test_lines = 2000
+
+[testing]
+core_gates = true
+property_fuzz = true
+mutation = "nightly"
+e2e_visual = "off"
+formal_proof = "off"
+
+[attack_loop]
+enabled = true
+target_env = "test"
+personas = ["happy_path", "sad_path", "security_redteam", "chaos_recovery"]
+require_reproducer = true
+max_rounds = 3
+auto_fix = false
+
+[commands]
+test = ["python3", "-W", "error", "-m", "unittest", "discover", "-s", "tests", "-v"]
+
+[deploy.uat]
+host_role = "uat-app"
+data_policy = "isolated-copy"
+external_publish = false
+
+[deploy.prod]
+host_role = "ops-control"
+data_policy = "prod"
+external_publish = false
+requires_qual_gate = true
