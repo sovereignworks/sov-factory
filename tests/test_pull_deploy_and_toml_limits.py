@@ -61,6 +61,9 @@ class PullAndTomlTests(unittest.TestCase):
             res = pull_deploy_once("https://example.invalid/r.git", "main", base, "sovworks-client", "http://x/health", heartbeat_path=hb, runner=runner, proof_fn=lambda e, s: (True, "ok"))
             self.assertEqual(res, {"ok": True, "changed": True, "rolled_back": False, "sha": SHA, "detail": "ok"})
             self.assertIn(["uv", "sync", "--frozen"], [c for c, _ in runner.calls])
+            uv_kws = [kw for c, kw in runner.calls if c == ["uv", "sync", "--frozen"]]
+            self.assertEqual(len(uv_kws), 1)
+            self.assertEqual(uv_kws[0].get("cwd"), str(base / "releases" / SHA))
             self.assertEqual(json.loads(hb.read_text(encoding="utf-8"))["status"], "deployed")
     def test_pull_rollback(self):
         with tempfile.TemporaryDirectory() as td:
@@ -79,6 +82,16 @@ class PullAndTomlTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 pull_deploy_once("https://example.invalid/r.git", "main", base, "sovworks-client", "http://x/health", runner=FailRunner("fetch"), proof_fn=lambda e, s: (True, "ok"))
             self.assertFalse((base / "releases" / SHA).exists())
+    def test_failed_uv_sync_removes_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "app"
+            runner = FailRunner("uv")
+            with self.assertRaises(RuntimeError):
+                pull_deploy_once("https://example.invalid/r.git", "main", base, "sovworks-client", "http://x/health", runner=runner, proof_fn=lambda e, s: (True, "ok"))
+            self.assertFalse((base / "releases" / SHA).exists())
+            uv_kws = [kw for c, kw in runner.calls if c == ["uv", "sync", "--frozen"]]
+            self.assertEqual(len(uv_kws), 1)
+            self.assertEqual(uv_kws[0].get("cwd"), str(base / "releases" / SHA))
     def test_first_deploy_rollback_stop(self):
         for fail_stop, expected in ((False, True), (True, False)):
             with tempfile.TemporaryDirectory() as td:

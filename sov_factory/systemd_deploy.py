@@ -214,13 +214,15 @@ def pull_deploy_once(repo_url: str, ref: str, base_dir: Path, unit: str, health_
             _checked(["git", "clone", "--depth", "1", "--", repo_url, str(stage)], git_timeout_s)
             _checked(["git", "-C", str(stage), "fetch", "--depth", "1", "origin", sha], git_timeout_s)
             _checked(["git", "-C", str(stage), "checkout", "--detach", sha], git_timeout_s)
-            _checked(["uv", "sync", "--frozen"], sync_timeout_s, cwd=str(stage))
         except Exception:
             shutil.rmtree(stage, ignore_errors=True)
             raise
         os.replace(stage, rel_dir)
-    else:
+    try:
         _checked(["uv", "sync", "--frozen"], sync_timeout_s, cwd=str(rel_dir))
+    except Exception:
+        shutil.rmtree(rel_dir, ignore_errors=True)
+        raise
     deployer = make_systemd_deployer({"live": base}, {"live": unit}, user_scope=user_scope, use_sudo=use_sudo, runner=runner)
     deployer("live", sha)
     ok, detail = proof("live", sha)
