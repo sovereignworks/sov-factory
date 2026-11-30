@@ -1,5 +1,5 @@
 """Tests for forced deploy and selfcheck."""
-import io, subprocess, tarfile, tempfile, unittest
+import fcntl, io, subprocess, tarfile, tempfile, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from sov_factory.systemd_deploy import parse_forced_deploy_sha, run_selfcheck, safe_extract_tar_gz, tarball_deploy_once
@@ -77,3 +77,14 @@ class ForcedDeployTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("status=down", pushes[-1])
             self.assertNotIn("push.invalid", out.getvalue())
+
+    def test_tarball_deploy_lock_blocks_overlap(self):
+        sha = "d" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base"
+            base.mkdir(parents=True)
+            with (base / ".deploy.lock").open("a+") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(RuntimeError, "deploy already in progress"):
+                    tarball_deploy_once(sha, _tar([(tarfile.TarInfo("app.py"), b"x\n")]), base, "svc.service", "http://health.invalid", use_sudo=False, runner=lambda *args, **kwargs: subprocess.CompletedProcess([], 0, "", ""), proof_fn=lambda env, exp: (True, "proof"))
+            self.assertFalse((base / "releases" / sha).exists())

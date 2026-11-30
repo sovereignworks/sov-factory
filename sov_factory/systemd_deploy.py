@@ -5,6 +5,8 @@ import argparse, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.er
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+try: import fcntl
+except ImportError: fcntl = None
 
 SHA_RE, UNIT_RE, HEX_SHA_RE, FULL_SHA_RE, DEPLOY_CMD_RE = re.compile(r"^[A-Za-z0-9._-]{4,64}$"), re.compile(r"^[A-Za-z0-9_.@-]{1,128}$"), re.compile(r"^[0-9a-f]{7,40}$"), re.compile(r"^[0-9a-f]{40}$"), re.compile(r"sovworks-deploy ([0-9a-f]{40})")
 
@@ -124,17 +126,23 @@ def _sync_and_activate(base, unit, sha, health_url, prepare, *, use_sudo, user_s
     if not ok:
         if disk_hb is not None: disk_hb()
         raise RuntimeError(detail)
-    (releases := base / "releases").mkdir(parents=True, exist_ok=True)
-    rel_dir, stage = releases / sha, releases / f".stage-{sha}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
-    created = prepare(stage, rel_dir)
-    if created:
+    base.mkdir(parents=True, exist_ok=True)
+    with (base / ".deploy.lock").open("a+") as lf:
         try:
-            proc = runner([*uv_cmd, "sync", "--frozen"], capture_output=True, text=True, timeout=sync_timeout_s, cwd=str(rel_dir))
-            if proc.returncode != 0: raise RuntimeError(f"command failed rc={proc.returncode}: uv sync failed {getattr(proc, 'stderr', '')}")
-        except Exception:
-            shutil.rmtree(rel_dir, ignore_errors=True)
-            raise
-    return _activate_release(base, unit, sha, health_url, use_sudo=use_sudo, user_scope=user_scope, heartbeat_path=heartbeat_path, runner=runner, proof_fn=proof_fn)
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB) if fcntl is not None else None
+        except BlockingIOError:
+            raise RuntimeError("deploy already in progress")
+        (releases := base / "releases").mkdir(parents=True, exist_ok=True)
+        rel_dir, stage = releases / sha, releases / f".stage-{sha}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+        created = prepare(stage, rel_dir)
+        if created:
+            try:
+                proc = runner([*uv_cmd, "sync", "--frozen"], capture_output=True, text=True, timeout=sync_timeout_s, cwd=str(rel_dir))
+                if proc.returncode != 0: raise RuntimeError(f"command failed rc={proc.returncode}: uv sync failed {getattr(proc, 'stderr', '')}")
+            except Exception:
+                shutil.rmtree(rel_dir, ignore_errors=True)
+                raise
+        return _activate_release(base, unit, sha, health_url, use_sudo=use_sudo, user_scope=user_scope, heartbeat_path=heartbeat_path, runner=runner, proof_fn=proof_fn)
 def pull_deploy_once(repo_url: str, ref: str, base_dir: Path, unit: str, health_url: str, *, use_sudo: bool = True, user_scope: bool = False, heartbeat_path: Path | None = None, min_free_mb: int = 256, git_timeout_s: int = 45, sync_timeout_s: int = 180, runner=subprocess.run, proof_fn=None) -> dict[str, Any]:
     validate_unit_name(unit)
     if use_sudo and not unit.startswith("sovworks-"): raise ValueError(f"sovworks- prefix required with sudo: {unit!r}")
