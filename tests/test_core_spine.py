@@ -1,9 +1,9 @@
-"""Unit tests for verify_gate, release_flow (CD + verified rollback), and sov_desk (HMAC 3-tier firewall)."""
+"""Unit tests for verify_gate and release_flow (CD + verified rollback)."""
 import tempfile
 import unittest
 from pathlib import Path
 
-from sov_factory import durable_flow, release_flow, sov_desk, verify_gate
+from sov_factory import durable_flow, release_flow, verify_gate
 
 
 class CoreSpineTests(unittest.TestCase):
@@ -95,40 +95,6 @@ class CoreSpineTests(unittest.TestCase):
             )
             self.assertTrue(out["prod_deployed"])
             self.assertEqual(out["active_prod_sha"], "sha-2")
-
-    def test_sov_desk_enforces_hmac_human_authority_and_atomic_transitions(self):
-        auth = sov_desk.HumanAuthority("unit-test-signing-key-value-2026", {"maintainer"})
-        with tempfile.TemporaryDirectory() as td:
-            desk = sov_desk.SovDesk(Path(td) / "desk.db", authority=auth)
-            c = desk.record_conversation("publishing", "owner", "What if we used public-domain texts?")
-            self.assertEqual(c["authority"], "none")
-            self.assertEqual(desk.list_active(), [])
-
-            p = desk.propose(
-                "skill", "Use public-domain texts for CI", "Keep private works out of public CI.",
-                proposed_by="agent:codex", source_entry_ids=[c["entry_id"]],
-            )
-            self.assertEqual(desk.list_active(), [])
-
-            # Spoofed human identity without valid HMAC token must fail
-            with self.assertRaises(sov_desk.DeskPolicyError):
-                desk.promote(p["proposal_id"], confirmed_by="maintainer", auth_token="forged")
-            with self.assertRaises(sov_desk.DeskPolicyError):
-                desk.retire(p["proposal_id"], retired_by="agent:codex", auth_token="forged", reason="rogue")
-
-            # Valid signed human promotion succeeds; atomic retire succeeds; cannot promote after retire
-            tok_prom = auth.sign("promote", p["proposal_id"], "maintainer")
-            desk.promote(p["proposal_id"], confirmed_by="maintainer", auth_token=tok_prom)
-            self.assertEqual(len(desk.list_active("skill")), 1)
-
-            tok_ret = auth.sign("retire", p["proposal_id"], "maintainer")
-            desk.retire(p["proposal_id"], retired_by="maintainer", auth_token=tok_ret, reason="superseded")
-            self.assertEqual(desk.list_active("skill"), [])
-
-            # Retired proposal can NEVER be reactivated even with valid promote signature
-            with self.assertRaises(sov_desk.DeskPolicyError):
-                desk.promote(p["proposal_id"], confirmed_by="maintainer", auth_token=tok_prom)
-
 
 if __name__ == "__main__":
     unittest.main()

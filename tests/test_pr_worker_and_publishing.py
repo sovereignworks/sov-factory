@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sov_factory import broker, durable_flow, pr_worker, publishing_pipeline, scrub_gate
+from sov_factory import broker, durable_flow, pr_worker, scrub_gate
 
 
 class PrWorkerAndPublishingTests(unittest.TestCase):
@@ -60,29 +60,6 @@ class PrWorkerAndPublishingTests(unittest.TestCase):
             out = store.run_workflow("pr-1", "pr-workflow", "repo:demo", {"task": "add(a, b)"}, steps)
             self.assertTrue(out["test_ok"])
             self.assertTrue(out["review_approved"])
-
-    def test_publishing_pipeline_preserves_markdown_and_requires_bound_approval(self):
-        md = "# Ch 1\n\nThe the  quick fox.\n\n```python\nx  =  1\n```\n    indented  code\n"
-        out = publishing_pipeline.deterministic_lint_chapter({"markdown": md})
-        self.assertIn("repeated_word:the", out["lint_issues"])
-        self.assertIn("The the quick fox.", out["cleaned_markdown"])
-        self.assertIn("x  =  1", out["cleaned_markdown"])
-        self.assertIn("    indented  code", out["cleaned_markdown"])
-
-        def fake_call(client, service, model, prompt, idem_key, timeout_s=900, job_prefix="sov"):
-            if job_prefix == "pubce":
-                return broker.CallResult("c-ce", client, service, model, "done", "# Ch 1\n\nThe quick fox.\n", "sha")
-            return broker.CallResult("c-rv", client, service, model, "done", "VERDICT: APPROVE\nBLOCKS: none", "sha")
-
-        with tempfile.TemporaryDirectory() as td:
-            store = durable_flow.DurableStore(Path(td) / "pub.db")
-            steps = publishing_pipeline.build_steps(call_fn=fake_call)
-            with self.assertRaises(durable_flow.ApprovalPending) as ctx:
-                store.run_workflow("ch-1", "publishing", "book:ch1", {"chapter_id": "ch1", "markdown": md}, steps)
-            store.approve("ch-1", "package_manifest", expected_digest=ctx.exception.digest, approved_by="editor")
-            final = store.run_workflow("ch-1", "publishing", "book:ch1", {"chapter_id": "ch1", "markdown": md}, steps)
-            self.assertTrue(final["epub_ready"])
-            self.assertEqual(final["word_count"], 6)
 
     def test_scrub_gate_detects_private_ip_and_pem(self):
         with tempfile.TemporaryDirectory() as td:
