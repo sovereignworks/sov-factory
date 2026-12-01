@@ -22,6 +22,15 @@ class StoryRunnerAndSystemdDeployTests(unittest.TestCase):
             return broker.CallResult("c-cod", client, service, model, "done", body, "sha")
         return broker.CallResult("c-qa", client, service, model, "done", "VERDICT: APPROVE\nBLOCKS: none", "sha")
 
+    def test_mandatory_protected_kernel_vs_userspace_paths(self):
+        for path in ("sov-program.toml", "sov_client/auth.py", "sov_client/server.py", "sov_factory/size_gate.py"):
+            with self.subTest(path=path), self.assertRaises(pr_worker.PolicyError):
+                pr_worker.parse_file_blocks(f"=== FILE: {path} ===\nx=1\n=== END FILE ===", story_runner._MANDATORY_PROTECTED)
+        for path in ("sov_client/ui.html", "sov_client/operator_chat.py", "sov_pub_kit/radar.py"):
+            with self.subTest(path=path):
+                files = pr_worker.parse_file_blocks(f"=== FILE: {path} ===\nx=1\n=== END FILE ===", story_runner._MANDATORY_PROTECTED)
+                self.assertEqual(set(files), {path})
+
     def test_story_runner_executes_4_stages_and_enforces_repo_kernel_policy_even_if_flag_omitted(self):
         published = []
         with tempfile.TemporaryDirectory() as td:
