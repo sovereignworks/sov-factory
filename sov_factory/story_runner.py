@@ -14,7 +14,8 @@ from typing import Any, Callable
 from sov_factory import broker, durable_flow, pr_worker, verify_gate
 
 DEFAULT_KERNEL_REPOS = frozenset({"sovereignworks/sov-factory", "sov-factory"})
-_MANDATORY_PROTECTED = (".github/**",)
+_MANDATORY_PROTECTED = (".github/**", "sov-program.toml", "gateway-checks/**", "sov_client/auth.py", "sov_client/server.py", "sov_client/redaction.py",
+                        "sov_factory/size_gate.py", "sov_factory/scrub_gate.py", "sov_factory/systemd_deploy.py", "sov_factory/sprint_chain.py", "sov_factory/story_runner.py", "sov_factory/agile_sprint.py")
 _VALID_RISK_TIERS = frozenset({"low", "medium", "high"})
 _HOOK_BASENAMES = frozenset({"conftest.py", "sitecustomize.py", "usercustomize.py", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"})
 _SHADOW_TOP_MODULES = frozenset(sys.stdlib_module_names) | frozenset({"pytest", "_pytest", "pluggy"})
